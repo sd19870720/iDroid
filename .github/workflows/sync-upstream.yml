@@ -1,0 +1,64 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # 04:00 Asia/Shanghai
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'sd19870720/iDroid'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge upstream main (excluding workflow files)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/tiann/iDroid.git
+          git fetch upstream main
+          echo "upstream: $(git rev-parse upstream/main)"
+          echo "fork:     $(git rev-parse HEAD)"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date."
+            exit 0
+          fi
+          # Keep this fork's .github/workflows exactly as they are: the default
+          # GITHUB_TOKEN cannot push workflow file changes, and upstream CI
+          # workflows stay disabled in this mirror fork. Everything else syncs.
+          rm -rf /tmp/fork-workflows
+          cp -a .github/workflows /tmp/fork-workflows
+          set +e
+          git merge --no-ff --no-commit upstream/main
+          merge_rc=$?
+          set -e
+          unmerged="$(git diff --name-only --diff-filter=U || true)"
+          if [ -n "$unmerged" ]; then
+            bad="$(printf '%s\n' "$unmerged" | grep -v '^\.github/workflows/' || true)"
+            if [ -n "$bad" ]; then
+              echo "Merge conflicts outside .github/workflows:"
+              echo "$bad"
+              git merge --abort
+              exit 1
+            fi
+          elif [ "$merge_rc" -ne 0 ]; then
+            git merge --abort || true
+            exit 1
+          fi
+          rm -rf .github/workflows
+          mkdir -p .github
+          cp -a /tmp/fork-workflows .github/workflows
+          git add -A .github/workflows
+          git commit -m "Sync upstream tiann/iDroid main (excluding workflow files)"
+          git push origin HEAD:main
+          echo "synced to $(git rev-parse HEAD)"
