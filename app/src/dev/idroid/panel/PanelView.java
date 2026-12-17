@@ -124,6 +124,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final android.graphics.Matrix pose = new android.graphics.Matrix(), poseBack = new android.graphics.Matrix();
     private boolean posed, away;  // away: its back is to the eye, and nothing of it shows
+    // Only WatchCase calls pose(). Until then input need not take the native display lock.
+    private volatile boolean hasPoseSource;
     private static final int MAX_FINGERS = 5;
     /** How near the top or bottom edge, in mm of this screen's glass, a finger comes down to be taken for one coming in over it. */
     private static final float RIM_MM = 5f;
@@ -413,8 +415,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
-    /** A new boot: the failure the last one ended with goes. */
-    void clearFailure() {
+    /** A reconnect keeps the current frame baseline unless a failure was covering the panel. */
+    void clearFailure(boolean reset) {
+        if (!reset && !failed) return;
         layerFramesAtBoot = DisplayLink.frames();
         requestedHz = 0;  // the last boot's rate goes with it: the new guest reports its own
         failed = false;
@@ -938,6 +941,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * no touch reaches it.
      */
     void pose(android.graphics.Matrix m, boolean away) {
+        if (!hasPoseSource) hasPoseSource = true;
         boolean hidden;
         synchronized (lock) {
             boolean was = this.away;
@@ -1933,14 +1937,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    /** Maps Android view coordinates (px, py) into iOS portrait panel coordinates [0..1]x[0..1]. */
-    private boolean mapToPanel(float px, float py, float[] out) {
+    /** Maps each sample directly into this finger's portrait panel coordinates. */
+    private void send(long nanos, int finger, int phase, float px, float py) {
         float u, v;
         int q;
         synchronized (lock) {
             if (mac && externalHolder != null) {
                 int vw = getWidth(), vh = getHeight();
-                if (vw <= 0 || vh <= 0) return false;
+                if (vw <= 0 || vh <= 0) return;
                 float panelAspect = screen.width() > 0 && screen.height() > 0
                         ? screen.width() / screen.height() : defaultAspect;
                 u = clamp01(ExternalTrackpad.normalizeX(px, vw, vh, panelAspect));
@@ -1954,19 +1958,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         switch (q & 3) {
-            case 1:  out[0] = 1f - v; out[1] = u;      break;
-            case 2:  out[0] = 1f - u; out[1] = 1f - v; break;
-            case 3:  out[0] = v;      out[1] = 1f - u; break;
-            default: out[0] = u;      out[1] = v;      break;
+            case 1:  fingerX[finger] = 1f - v; fingerY[finger] = u;      break;
+            case 2:  fingerX[finger] = 1f - u; fingerY[finger] = 1f - v; break;
+            case 3:  fingerX[finger] = v;      fingerY[finger] = 1f - u; break;
+            default: fingerX[finger] = u;      fingerY[finger] = v;      break;
         }
-        return true;
-    }
-
-    private void send(long nanos, int finger, int phase, float px, float py) {
-        float[] pt = new float[2];
-        if (!mapToPanel(px, py, pt)) return;
-        fingerX[finger] = pt[0];
-        fingerY[finger] = pt[1];
         link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], relativeTouch);
     }
 
@@ -2315,7 +2311,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (link == null || mac || !showsIos()) return super.onHoverEvent(e);
         if (e.getPointerCount() <= 0 || !isStylus(e, 0)) return super.onHoverEvent(e);
         android.graphics.Matrix back = null;
-        if (canPose()) {
+        if (hasPoseSource && canPose()) {
             synchronized (lock) {
                 if (away) return true;
                 if (posed) back = new android.graphics.Matrix(poseBack);
@@ -2355,7 +2351,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (mac && handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
-        if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
+        if (hasPoseSource && canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
             synchronized (lock) {
                 if (away) return true;
                 if (posed) back = new android.graphics.Matrix(poseBack);

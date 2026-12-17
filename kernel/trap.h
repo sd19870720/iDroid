@@ -75,9 +75,18 @@ void necp_reset(NecpReset how);
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
+void codesign_before_fork();
+void codesign_after_fork(bool child);
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+int spawn_open(const char* name, int flags, unsigned mode);
+Sys checked_truncate(const char* name, int64_t length);
+bool is_open_receiver(int fd);
+bool begin_open_exec();
+void end_open_exec();
+void open_before_fork();
+void open_after_fork(bool child);
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();
@@ -87,6 +96,8 @@ int replace_guest_slot(int from, int to, int flags);
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
 // openbyid_np to resolve file-reference URLs and bookmarks across processes.
 void init_ino_cache();
+// Generate kern.bootsessionuuid once before the first fork so every guest process shares it.
+void init_boot_session_uuid();
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
@@ -103,6 +114,11 @@ int32_t volume_dev(int fd);
 
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);
+
+// Snapshot membership and metadata across session adoption/reclamation. Call outside
+// the IPC lock; message construction already pins its lookup with that lock.
+struct AuditIdentity { int32_t asid, auid; };
+AuditIdentity audit_identity_of_pid(int32_t pid);
 
 // fchmod_extended(fd, uid, gid, mode, xsecurity) (bsd_fs.cpp): the owner and the mode of a
 // descriptor together, an id or a mode of -1 leaving it alone, ACLs not kept; the superuser

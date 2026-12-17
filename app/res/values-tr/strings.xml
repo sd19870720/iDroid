@@ -297,7 +297,6 @@
     <string name="logs_text_detail">ZIP dosyası yüklenemezse aygıt ayrıntılarını ve günlüklerden alınan bölümleri gözden geçirin. Paylaşmadan önce kişisel bilgilerinizi kaldırın.</string>
     <string name="logs_collecting">Günlükler toplanıyor…</string>
     <string name="logs_failed">Günlükler toplanamadı: %1$s</string>
-    <string name="settings_about">Hakkında</string>
     <string name="settings_licenses">Lisanslar</string>
     <string name="about_body">iDroid, bir iPhone\'un sistemini, iOS\'u, bir Android uygulamasının içinde doğrudan bu aygıtın işlemcisi üzerinde çalıştırır.</string>
     <string name="about_site">Web sitesi</string>
@@ -361,4 +360,6 @@
     <string name="running_channel">Sistem çalışıyor</string>
     <string name="running_title">iOS çalışıyor</string>
     <string name="running_text">Arka planda çalışmaya devam eder; böylece bildirimleri ve zamanlayıcıları sürer.</string>
+    <string name="settings_sileo_downloading">Sileo ve Procursus temel paketleri indiriliyor… %%%1$d</string>
+    <string name="settings_sileo_download_failed">Sileo ve Procursus temel paketleri indirilemedi. Sileo kapalı kalacak.\n\n%1$s</string>
 </resources>

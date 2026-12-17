@@ -370,10 +370,11 @@ int main() {
     p.pixel_format = 0x26424741;  // '&BGA'
     p.plane_count = 1;
     p.planes[0] = {1088, 1984, 0, 0, 0x85cf40, 1024, 16, 16};
+    p.planes[0].ext_right = 4;
     p.alloc_size = 0x85cf40;
     check(iosurface::layout(p) && p.pixel_format == 0x42475241 && p.plane_count == 0 &&
               p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
-              p.bytes_per_row == 1088 * 4,
+              p.bytes_per_row == 1088 * 4 && p.planes[0].ext_right == 0,
           "&BGA strips 16x16 tile geometry and serves linear BGRA");
   }
   {
@@ -1139,6 +1140,46 @@ int main() {
                     std::string::npos,
             "selector 10 reply carries matching seed and OSSerializeBinary value");
       check(kv_get(id, "Missing", reply) == 0 && reply.empty(), "selector 10 returns empty for missing key");
+
+      // A reference must name a complete object, not the array being parsed.
+      std::string unfinished = kv_hdr(id);
+      push_u32(unfinished, 0xd3u);
+      push_u32(unfinished, 0x82000002u);
+      push_u32(unfinished, 12u << 24);
+      push_str_tok(unfinished, 8, true, "Incomplete");
+      const uint32_t before_invalid = st_word(0x20);
+      check(iosurface::method(9, {}, unfinished, nullptr, out, reply) != 0 &&
+            st_word(0x20) == before_invalid, "reject unfinished attachment without changing the seed");
+
+      // An array of repeated data references must fit after expansion.
+      std::string oversized = kv_hdr(id);
+      push_u32(oversized, 0xd3u);
+      push_u32(oversized, 0x82000002u);
+      push_u32(oversized, (2u << 24) | 16u);
+      push_u32(oversized, (10u << 24) | (1u << 20));
+      oversized.append(1u << 20, 'x');
+      for (int i = 1; i < 16; ++i)
+        push_u32(oversized, (i == 15 ? 0x80000000u : 0u) | (12u << 24) | 2u);
+      push_str_tok(oversized, 8, true, "OverBudget");
+      const uint32_t before_oversized = st_word(0x20);
+      check(iosurface::method(9, {}, oversized, nullptr, out, reply) ==
+                static_cast<int32_t>(0xe00002c2) &&
+            st_word(0x20) == before_oversized, "reject over-budget attachment without changing the seed");
+
+      // A completed reference still has to fit at the point it is expanded.
+      std::string deep = kv_hdr(id);
+      push_u32(deep, 0xd3u);
+      push_u32(deep, 0x82000002u);
+      push_u32(deep, (2u << 24) | 2u);
+      for (int i = 0; i < 7; ++i)
+        push_u32(deep, (i ? 0x80000000u : 0u) | (2u << 24) | 1u);
+      push_u32(deep, 0x80000000u | (11u << 24) | 1u);
+      for (int i = 0; i < 10; ++i) push_u32(deep, 0x80000000u | (2u << 24) | 1u);
+      push_u32(deep, 0x80000000u | (12u << 24) | 2u);
+      push_str_tok(deep, 8, true, "TooDeep");
+      const uint32_t before_deep = st_word(0x20);
+      check(iosurface::method(9, {}, deep, nullptr, out, reply) != 0 &&
+            st_word(0x20) == before_deep, "reject over-depth reference expansion without changing the seed");
 
       // Dict set_value with shared kOSSerializeObject (type 12) reference survives removing first key.
       std::string set_dict = kv_hdr(id);
@@ -2318,6 +2359,35 @@ int main() {
                   reply_u32(looked, o1 + 0x90) == 6 && reply_u32(looked, o1 + 0x94) == 8,
               "lookup reply preserves all four extended pixel fields on both planes");
         const uint64_t rel[6] = {qid};
+        iosurface::trap(5, rel);
+        iosurface::trap(5, rel);
+      }
+
+      iosurface::Props flat{};
+      flat.width = 124;
+      flat.height = 156;
+      flat.pixel_format = 0x4c303038;  // L008
+      flat.bytes_per_row = 160;
+      flat.offset = 162;
+      flat.alloc_size = 25600;
+      flat.planes[0].ext_right = 34;
+      flat.planes[0].ext_bottom = 3;
+      flat.planes[0].ext_left = 2;
+      flat.planes[0].ext_top = 1;
+      auto flat_reply = [&](const std::vector<uint8_t>& buf) {
+        return buf.size() == 0x88 + 0x98 && reply_u32(buf, 0x58) == 0 && reply_u32(buf, 0x40) == 162 &&
+               reply_u32(buf, 0x110) == 34 && reply_u32(buf, 0x114) == 3 &&
+               reply_u32(buf, 0x118) == 2 && reply_u32(buf, 0x11c) == 1;
+      };
+      made.clear();
+      looked.clear();
+      check(iosurface::method(0, {}, "", &flat, out, made) == 0 && flat_reply(made),
+            "non-planar create reply stores all four edges in record zero");
+      if (!made.empty()) {
+        uint32_t id = reply_u32(made, 0x18);
+        check(iosurface::method(4, {id}, "", nullptr, out, looked) == 0 && flat_reply(looked),
+              "non-planar lookup preserves record zero");
+        const uint64_t rel[6] = {id};
         iosurface::trap(5, rel);
         iosurface::trap(5, rel);
       }
