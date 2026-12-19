@@ -102,6 +102,7 @@ static bool g_test_mac = false;
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
+bool phone() { return !g_test_mac; }
 const Identity& get() {
   static Identity i;
   return i;
@@ -149,8 +150,15 @@ static bool g_swap_release = false;
 
 namespace gpu {
 bool available = false, excluded = false, hosted = false;
+uint32_t test_vendor_id = 0, test_device_id = 0;
 static std::vector<Shown> shown_swaps;  // what the host's screen has shown, told once
 bool present() { return available; }
+bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
+  if (!available || !test_vendor_id) return false;
+  if (vendor_id) *vendor_id = test_vendor_id;
+  if (device_id) *device_id = test_device_id;
+  return true;
+}
 bool has_host() { return hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return excluded; }
@@ -228,6 +236,7 @@ void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
+void color_matrix(const float[9]) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 static void (*g_changed_hook)() = nullptr;
@@ -918,6 +927,53 @@ static void* alloc_guest_ool(size_t size) {
     munmap(p, size);
   }
   return nullptr;
+}
+
+static void test_gpu_pci_ids() {
+  std::string match, plane, ask_vendor, ask_device;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>");
+  putCStr(plane, "IOService");
+  putCStr(ask_vendor, "vendor-id");
+  put32(ask_vendor, 16);
+  putCStr(ask_device, "device-id");
+  put32(ask_device, 16);
+
+  const auto iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const auto accel = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  expect("GPU accelerator entry", accel != ~0ull, 1);
+  if (accel == ~0ull) return;
+
+  const auto piter = ask_port(2814, mig::Kobj::kIoObject, accel, plane);
+  const auto parent = ask_port(2802, mig::Kobj::kIoIterator, piter);
+  expect("GPU parent entry", parent != ~0ull, 1);
+  if (parent == ~0ull) return;
+
+  std::string reply;
+  expect("GPU parent class", ask(2800, static_cast<uint32_t>(parent), "", &reply), 0);
+  expect("GPU parent class is AppleARMIODevice", cstrFrom(reply) == "AppleARMIODevice", 1);
+  expect("GPU parent vendor-id", ask(2812, static_cast<uint32_t>(parent), ask_vendor, &reply), 0);
+  expect("GPU parent vendor-id bytes",
+         reply.size() >= 8 && u32At(reply, 0) == 4 && u32At(reply, 4) == 0x5143u, 1);
+  expect("GPU parent device-id", ask(2812, static_cast<uint32_t>(parent), ask_device, &reply), 0);
+  expect("GPU parent device-id bytes",
+         reply.size() >= 8 && u32At(reply, 0) == 4 && u32At(reply, 4) == 0x44050a31u, 1);
+
+  std::string hid_match;
+  putCStr(hid_match, "<dict><key>IOProviderClass</key><string>IOHIDResource</string></dict>");
+  const auto hiter = ask_port(2804, mig::Kobj::kIoObject, 0, hid_match);
+  const auto hid = ask_port(2802, mig::Kobj::kIoIterator, hiter);
+  if (hid != ~0ull) {
+    constexpr int32_t noResources = static_cast<int32_t>(0xe00002be);
+    constexpr int32_t notFound = static_cast<int32_t>(0xe00002f0);
+    expect("sibling IOHIDResource lacks vendor-id",
+           ask(2812, static_cast<uint32_t>(hid), ask_vendor, &reply), noResources);
+    std::string search_vendor;
+    putCStr(search_vendor, "IOService");
+    putCStr(search_vendor, "vendor-id");
+    put32(search_vendor, 3);  // kIORegistryIterateRecursively | kIORegistryIterateParents
+    expect("sibling IOHIDResource upward search lacks vendor-id",
+           ask(2879, static_cast<uint32_t>(hid), search_vendor, &reply), notFound);
+  }
 }
 
 // Run in a child before the parent loads its GPU-less registry.
@@ -1753,6 +1809,18 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  // The device tree's /product, as the iPhone 14's has it: a notch, no island.
+  Val product = Val::dictOf({
+      {"name", Val("product")},
+      {"class", Val("IOService")},
+      {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(14)},
+      {"planes", Val(2)},
+      {"props", Val::dictOf({
+          {"artwork-device-subtype", Val::data(std::string("\xe4\x09\0\0", 4))},  // 2532
+      })},
+      {"children", Val::arrOf({})},
+  });
   Val dtRoot = Val::dictOf({
       {"name", Val("device-tree")},
       {"class", Val("IOService")},
@@ -1762,7 +1830,7 @@ int main() {
       {"props", Val::dictOf({
           {"name", Val::data(std::string("device-tree\0", 12))},
       })},
-      {"children", Val::arrOf({})},
+      {"children", Val::arrOf({product})},
   });
   Val surfaceRoot = Val::dictOf({
       {"name", Val("IOSurfaceRoot")},
@@ -1853,6 +1921,20 @@ int main() {
     int status = 0;
     expect("GPU method replies", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      gpu::available = true;
+      gpu::test_vendor_id = 0x5143u;
+      gpu::test_device_id = 0x44050a31u;
+      test_gpu_pci_ids();
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("GPU parent PCI IDs", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
   // The registry loads once per process. Check the camera's class chain on
   // separate boots, including a GPU available only to wallpaper providers.
   std::string cameraClass;
@@ -1868,6 +1950,39 @@ int main() {
     int status = 0;
     expect(excluded ? "camera excluded" : "camera accelerated",
            child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // --dynamic-island: /product says it has an island, with the shape of the island iPhone
+  // nearest the panel (an iPhone 15's 393 x 852 pt at 2x: subtype 2556, 55 pt corners).
+  // Without it, /product stays the notch's (the parent's registry, below).
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      iokit::g_dynamic_island = true;
+      iokit::g_panel_width = 786;
+      iokit::g_panel_height = 1704;
+      std::string match;
+      putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+      const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+      expect("find product", node != ~0ull, 1);
+      std::string reply;
+      for (auto [key, want] : {std::pair<const char*, std::string>{"island-notch-location", std::string("\1\0\0\0", 4)},
+                               {"artwork-device-subtype", std::string("\xfc\x09\0\0", 4)},
+                               {"display-corner-radius", std::string("\x6e\0\0\0\2\0\0\0", 8)}}) {
+        std::string ask_key;
+        putCStr(ask_key, key);
+        put32(ask_key, 16);
+        expect(key, ask(2812, static_cast<uint32_t>(node), ask_key, &reply), 0);
+        if (reply.size() < 4 + want.size() || u32At(reply, 0) != want.size() || reply.substr(4, want.size()) != want) {
+          printf("FAIL island %s\n", key);
+          ++failures;
+        }
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 
   // Run before the parent's first IOKit call so these threads race on load().
@@ -1937,6 +2052,16 @@ int main() {
   putCStr(miss, "Missing");
   put32(miss, 16);
   expect("get_property_bytes missing", ask(2812, 1, miss), kIOReturnNoResources);
+  {
+    std::string match;
+    putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+    const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+    std::string island;
+    putCStr(island, "island-notch-location");
+    put32(island, 16);
+    expect("no island without --dynamic-island",
+           ask(2812, static_cast<uint32_t>(node), island), kIOReturnNoResources);
+  }
   std::string text;
   putCStr(text, "Text");
   put32(text, 2);
