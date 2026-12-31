@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include "battery.h"
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
+#include "calendar.h"
 #include "cellular.h"
 #include "cpu_topo.h"
 #include "darwin.h"
@@ -45,6 +47,7 @@
 #include "tcp_endpoints.h"
 #include "ipc.h"
 #include "kcdata.h"
+#include "launch_services.h"
 #include "iokit.h"
 #include "sandbox.h"
 #include "shm.h"
@@ -116,6 +119,7 @@ int main(int argc, char** argv) {
   }
   const char* root = nullptr;
   const char* device_model = nullptr;
+  bool spin_given = false;
   const char* display = nullptr;
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
@@ -250,6 +254,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--rcv-spin") && i + 1 < argc) {
+      spin_given = true;
       const int us = atoi(argv[++i]);
       shm::g_spin_cap_us = us <= 0 ? 0 : us > 10000 ? 10000 : static_cast<uint32_t>(us);
     }
@@ -278,6 +283,7 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (!spin_given && identity::phone()) shm::g_spin_cap_us = std::min(shm::g_spin_cap_us, shm::kPhoneSpinCapUs);
   if (bluetooth::socket_path) {
     // Keep the idle VM fallback for other roots or a developer's own transport.
     const auto& model = identity::get();
@@ -368,6 +374,10 @@ int main(int argc, char** argv) {
   // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
   if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
+  // Likewise only by iOS's own boot: the mark of an lsd ended while it loaded its database.
+  if (identity::ios() && !scratch && !strcmp(program, "/sbin/launchd") &&
+      launch_services::forget_interrupted_load(path::root()) > 0)
+    logf("ikernel: removed the mark of an unfinished LaunchServices database load");
   trap::init_boot_session();
   {
     const std::string amfi_path = amfi::state_path_for(path::root(), scratch);
@@ -401,6 +411,7 @@ int main(int argc, char** argv) {
   proc::load_tweak_daemons();
   fileport::init();
   fsevents::init();
+  calendar::watch();  // after fileport::init, whose descriptors have fixed places
   if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
   kcdata::init();

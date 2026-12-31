@@ -113,6 +113,7 @@ namespace gpu {
 struct Record { uint64_t region_size = 64 * 1024; };
 Record g_record{};
 std::string g_host = "@pool-test";
+std::atomic<uint32_t> g_releases_begun{0}, g_releases_ended{0};
 std::mutex g_lock, g_connect_lock, g_ordered_lock, g_plain_lock, g_ram_lock, g_calls_lock, g_color_lock;
 bool g_color_unsupported = false, g_color_sent = false, g_color_in_flight = false, g_color_pending = false;
 uint64_t g_color_gen = 0;
@@ -395,6 +396,7 @@ int main() {
                 "void pool_watch_note_message_locked(",
                 "bool handle_pool_write_fault(",
                 "bool prepare_write(",
+                "uint64_t first_protected(",
                 "bool is_watched_writable(",
                 "void pool_watch_invalidate_guest_range(",
                 "void on_protect(",
@@ -626,7 +628,14 @@ int main() {
     pool_watch_flush_pending_locked();
     assert(((rpc->pool_prot[p_shared >> 6].load() >> (p_shared & 63)) & 1) == 1);
     if (i == 1) {
+      // Asking for the first protected byte changes nothing and counts no fault.
+      const uint8_t faults = g_watch_page_faults[p_shared].load();
+      assert(first_protected(va + hp + 8, va + hp + 16) == va + hp + 8);
+      assert(first_protected(va + hp - 8, va + hp + 16) <= va + hp);
+      assert(g_watch_page_state[p_shared].load() == kPoolPageProtected);
+      assert(g_watch_page_faults[p_shared].load() == faults);
       assert(prepare_write(va + hp, 64));
+      assert(first_protected(va + hp, va + hp + 64) == va + hp + 64);
     } else {
       *shared_ptr = 0x1000u + static_cast<uint32_t>(i);
     }

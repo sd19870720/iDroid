@@ -219,6 +219,12 @@ at the final store can turn both the Back arrow and its background white.
 
 ## Display timing
 
+To compare Android presentation paths, use `HOST_FLAGS='--display-route reader'`
+with `scripts/boot-gpu.sh` to select AImageReader. The default `auto` offers direct
+AHardwareBuffer delivery and retains the reader fallback. The choice is independent
+of the Shared pool. The host logs the delivery path after its first successful
+send to the panel relay and whenever that path changes.
+
 Pass `HOST_FLAGS=--trace-frames` to a development boot to log each host display
 request, including timeouts and refused pictures. It is independent of `-v` and
 `--trace`: it adds no command-buffer scan. With the switch off there are no extra
@@ -555,13 +561,20 @@ never contributes to this distribution. `--log frames` prints the individual
 measurement in `frame phase:` and the rolling budget in `frame pace:`.
 
 Three missed or predicted late frames in the last six feedback records at
-the current depth add one refresh. To remove one refresh during motion,
-16 consecutive frames must have enough time to reach the earlier latch with
-at least 1/12 refresh to spare. When Android deadline data is available,
-the same margin must hold there too. A pause of four refreshes lets four
-such frames suffice. A gap of 120 refreshes or a change of guest period
-resets the estimate and depth. Only frames issued at the current depth
-contribute to these decisions.
+the current depth add one refresh. Send time is checked against
+SurfaceFlinger's latch lead, while GPU readiness (`send + budget`) is checked
+against a learned display deadline lead that starts at zero, rises at step-up
+from non-cascaded late frames whose GPU finished after latch, and lowers when
+an on-time frame finishes closer to glass. After 16 consecutive frames with at
+least 1/12 refresh to spare against both deadlines, depth steps down on the
+next swap whose earlier target clears the previous swap's target by at least
+3/4 refresh (a skipped beat or brief gap), so two consecutive transactions
+never share one `desiredPresentTime`. When Android deadline data is available,
+the same margin must hold for send time on sampled frames (or raw slack when
+delivery is unsampled). A pause of four refreshes lets four such frames
+suffice. A gap of 120 refreshes or a change of guest period resets the
+estimate and depth. Only frames issued at the current depth contribute to
+these decisions.
 
 Each side says what it does, so an ikernel, a host and an app of different builds still show
 frames. The app says in 'IDSH' whether it tells glass times and keeps frames to their times. A

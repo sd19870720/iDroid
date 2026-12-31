@@ -135,6 +135,10 @@ struct LiveThread {
 // task_threads. The caller makes the send rights from the keys; a thread that ended since is
 // then simply not found by thread_info and the like.
 uint32_t live_threads(LiveThread* out, uint32_t max);
+// Whether a thread of this process goes by `port`: by the name it has now, or by the one in its
+// TSD, which it has from its start and marks its locks with. The two differ once it has dropped
+// the right to its own port and asked for it again (thread_self_trap).
+bool live_thread_named(uint32_t port);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
@@ -205,6 +209,11 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 void set_dispatchqueue_offset(uint64_t off);
 bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
+// True when a synchronous SIGSEGV at a null (or PAC-tagged null) PC came from guest execution
+// rather than host code. `from_guest` comes from idroid_signal_entry checking whether the
+// interrupted TPIDR_EL0 matched this thread's ThreadHost*.
+bool is_guest_null_pc_fault(int sig, int si_code, uint64_t pc, uint64_t fault_addr,
+                            const ThreadHost* th, uint64_t sp, uint64_t lr, bool from_guest);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 

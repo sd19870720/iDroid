@@ -1740,7 +1740,7 @@ bool host_region(uint64_t at, Region* out) {
     return true;
   };
 
-  const uint64_t glo = vm::kGuestLo;
+  const uint64_t glo = vm::guest_lo();
   const uint64_t ghi = vm::guest_hi();
   const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
   const pid_t pid = getpid();
@@ -1851,7 +1851,8 @@ void coalesce_subpage_tails(std::vector<Region>& regs) {
 }
 
 bool region_from_maps_fd(int fd, uint64_t at, Region* out) {
-  const uint64_t glo = vm::kGuestLo;
+  // The other process can use more of the reservation. Skip its PROT_NONE pages as usual.
+  const uint64_t glo = vm::reserved_lo();
   const uint64_t ghi = vm::guest_hi();
   const uint64_t start = at > glo ? at : glo;
   bool found = false, need_snapshot = false;
@@ -2200,6 +2201,15 @@ bool uniform_logical_prot(uint64_t lo, uint64_t hi, int host_prot, int* out_prot
   if (seen_cow && prot != host_prot) return false;
   *out_prot = host_prot;
   return true;
+}
+
+uint64_t first_protected(uint64_t addr, uint64_t len) {
+  const uint64_t hi = addr + len;
+  return hi <= addr ? hi : unwritten_copy(addr, gpu::first_protected(addr, hi));
+}
+
+uint32_t ranges_to_search() {
+  return g_cow_count.load(std::memory_order_relaxed) ? g_local_count.load(std::memory_order_relaxed) : 0;
 }
 
 int zero(uint64_t addr, uint64_t size) {

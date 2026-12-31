@@ -667,7 +667,7 @@ int main() {
         {image, 33, -1}, {aerial, 33, -1}, {image, 11, 0}, {aerial, 11, 0},
         {photosPoster, 33, -1}, {photosPoster, 14, -1}, {photosPoster, 11, 0},
         {share, 11, 0},  {folder, 11, 0}, {webkit, 11, -1}, {daemon, 11, -1},
-        {webkit, 8, 1},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
+        {webkit, 8, 2},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
     };
     for (const auto& c : cases) {
       int got = proc::shed_tier(c.path, c.pct, small);
@@ -706,8 +706,8 @@ int main() {
       printf("oom_score_adj: FAILED\n");
       failures++;
     }
-    // A 16 GB host still keeps WebKit until 6%.
-    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
+    // A 16 GB host still keeps WebKit until 6%, and behind idle non-core daemons (tier 2).
+    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 2) {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
       failures++;
     }
@@ -720,6 +720,38 @@ int main() {
           calm.shed_idle_daemons || calm.swap_budget != 0 || calm.elevated_pressure) {
         printf("swap_pressure_policy(calm): FAILED\n");
         failures++;
+      }
+      // Small swap: tighten the idle window before the general swap policy can run.
+      auto tight = [](long free, long avail, int live, bool mac = false, int64_t hidden = 0) {
+        return proc::swap_pressure_policy(7504588, avail, 3752288, free, hidden, mac, live);
+      };
+      const auto near = tight(938072, 1250700, 180);
+      if (!near.expedite_idle_exit || near.shed_idle_daemons ||
+          tight(938073, 1250700, 180).expedite_idle_exit ||
+          tight(800000, 1250700, 140).expedite_idle_exit ||
+          tight(800000, 1250700, 180, true).expedite_idle_exit ||
+          tight(800000, 1250700, 180, false, kSec).expedite_idle_exit ||
+          tight(800000, 1700000, 180).expedite_idle_exit ||
+          tight(-1, 1250700, 180).expedite_idle_exit ||
+          proc::swap_pressure_policy(7504588, 1250700, 0, 0, 0, false, 180).expedite_idle_exit ||
+          proc::swap_pressure_policy(7504588, 1250700, 1024000, 5000, 0, false, 180).expedite_idle_exit ||
+          !tight(222184, 651148, 180).shed_idle_daemons) {
+        printf("swap_pressure_policy(small swap): FAILED\n");
+        failures++;
+      }
+      // Tight swap expediting must not shrink a larger <= 6.5 GiB idle-exit budget (4 -> 2).
+      {
+        proc::IdleExitPolicy low_iep{};
+        low_iep.budget = 4;
+        proc::IdleExitPolicy zero_iep{};
+        proc::SwapPressurePolicy calm_sp{};
+        if (proc::effective_idle_exit_budget(low_iep, near) != 4 ||
+            proc::effective_idle_exit_budget(zero_iep, near) != 2 ||
+            proc::effective_idle_exit_budget(low_iep, calm_sp) != 4 ||
+            proc::effective_idle_exit_budget(zero_iep, calm_sp) != 0) {
+          printf("effective_idle_exit_budget: FAILED\n");
+          failures++;
+        }
       }
       // Pudding foreground high swap: 12 GB RAM (ram_gb=11), 19% avail, 60% swap used -> keep 8
       // most-recent user apps (>=180s), at most 1 helper .app, shed clean idle daemons, tighten
@@ -1146,12 +1178,17 @@ int main() {
       const proc::ShedLevels& levels;
       int want;
     } busy_cases[] = {
-        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 2},
-        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 2},
-        {akd, 5, tiny, -1},  {akd, 4, tiny, 2},   {daemon, 4, small, -1},
-        {webkit, 8, small, 1}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
+        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 3},
+        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 3},
+        {akd, 5, tiny, -1},  {akd, 4, tiny, 3},   {daemon, 4, small, -1},
+        {webkit, 8, small, 2}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
         {"/usr/libexec/securityd", 1, small, -1},
     };
+    if (!(proc::shed_tier(daemon, 2, small, false) < proc::shed_tier(webkit, 2, small, false) &&
+          proc::shed_tier(webkit, 2, small, false) < proc::shed_tier(akd, 2, small, true))) {
+      printf("shed_tier(critical order: idle daemon < webkit < busy daemon): FAILED\n");
+      failures++;
+    }
     for (const auto& c : busy_cases) {
       int got = proc::shed_tier(c.path, c.pct, c.levels, true);
       if (got != c.want) {

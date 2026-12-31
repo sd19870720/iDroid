@@ -56,6 +56,7 @@
 #include "loader.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "open_guard.h"
 #include "path.h"
 #include "sandbox.h"
 #include "shm.h"
@@ -250,6 +251,7 @@ struct Proc {
   bool container_from_env;        // only guessed from HOME at spawn: no container is expected
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
+  char root[path::kMax];          // process-wide virtual guest root (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int64_t started_ns;             // steady_clock ns when this process started (for respawn tracking)
@@ -963,6 +965,7 @@ void init_first(int32_t pid) {
   p.persona = kNoPersona;
   p.asid = 100000;
   snprintf(p.cwd, sizeof p.cwd, "/");
+  snprintf(p.root, sizeof p.root, "/");
   p.coalition_id[0] = 1;
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
@@ -1169,7 +1172,7 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
   img.host_pid = getpid();
   img.fd = -1;
   char hp[path::kMax], canonical[path::kMax];
-  const bool resolved = path::resolve(gpath, true, hp, canonical) == 0;
+  const bool resolved = path::resolve_real(gpath, true, hp, canonical) == 0;
   // Match XNU's vn_getpath(p_textvp) so PROC_PIDPATHINFO and dyld executable_path agree
   // (e.g. both report /private/var/... instead of /var/...).
   const char* stored = resolved ? canonical : gpath;
@@ -1232,13 +1235,12 @@ bool parse_shebang(const char* buf, ssize_t n, std::vector<std::string>* words) 
   return !words->empty();
 }
 
-// XNU shell image activation: read the first line of the script at guest_path
+// XNU shell image activation: read the first line of the script at guest_path (a real name)
 // and split it on spaces and tabs. The first word is the interpreter and the rest
 // are its arguments. XNU permits one such interpreter activation, not recursive ones.
-bool read_shebang(const char* guest_path, std::vector<std::string>* words,
-                  const char* base = nullptr) {
+bool read_shebang(const char* guest_path, std::vector<std::string>* words) {
   char host[path::kMax];
-  if (path::resolve(guest_path, true, host, nullptr, base)) return false;
+  if (path::resolve_real(guest_path, true, host)) return false;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   char buf[kShebangRead];
@@ -1258,12 +1260,14 @@ static int validate_exec_image_impl(const char* path_in, const char* base) {
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
   for (int depth = 0; depth < 2; ++depth) {
     char host_path[path::kMax];
-    int e = path::resolve(path_buf, true, host_path, nullptr, base);
+    // The image has been resolved already; its interpreter is named as the process sees it.
+    int e = depth == 0 ? path::resolve_real(path_buf, true, host_path)
+                       : path::resolve(path_buf, true, host_path, nullptr, base);
     if (e) return e;
     if (access(host_path, X_OK) != 0) return d::err(errno);
     int sfd = open(host_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (sfd < 0) {
-      if (errno == EMFILE || errno == ENFILE) return 0;
+      if (errno == EMFILE || errno == ENFILE) return d::EMFILE_;
       return d::err(errno);
     }
     struct stat st;
@@ -1315,7 +1319,31 @@ static int validate_exec_image_impl(const char* path_in, const char* base) {
   return 0;
 }
 
+// The same for a file of a Mac's sealed volume, which nobody can write to, in the caller's own table:
+// the open guard keeps other threads and forks from the descriptor. -1: the private table has to look
+// (a script, whose interpreter may be anywhere; a record lock that the close could drop; no descriptor).
+static int validate_sealed_image(const char* guest_path) {
+  char host_path[path::kMax];
+  if (const int e = path::resolve_real(guest_path, true, host_path)) return e;
+  struct stat st;
+  if (access(host_path, X_OK) != 0 || stat(host_path, &st) != 0) return d::err(errno);
+  if (!S_ISREG(st.st_mode)) return d::EACCES_;
+  char hdr[kShebangRead];
+  ssize_t n = -1;
+  {
+    Hold guard(trap::g_open_lock);
+    if (trap::g_record_locked) return -1;
+    const int fd = open(host_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    n = pread(fd, hdr, sizeof hdr, 0);
+    close(fd);
+  }
+  return n < 0 || (n >= 2 && hdr[0] == '#' && hdr[1] == '!') ? -1 : 0;
+}
+
 static int validate_exec_image(const char* path_in, const char* base = nullptr) {
+  if (darwin::g_macos_ssv && darwin::is_macos_sealed_guest_path(path_in))
+    if (const int e = validate_sealed_image(path_in); e >= 0) return e;
   struct Request {
     const char* path;
     const char* base;
@@ -1342,7 +1370,7 @@ static int validate_exec_image(const char* path_in, const char* base = nullptr) 
   munmap(stack, kStack);
   shm::clear_tid_cache();
   if (result < 0) return d::err(wait_error);
-  return request.error;
+  return request.error == d::EMFILE_ ? 0 : request.error;
 }
 
 static void* resume_warm_main(void*) {
@@ -1402,6 +1430,55 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 static void set_assumed_identity(const Cred& cr);
 static void clear_assumed_identity();
 
+// Writes the marker this boot's HomeReady reads and consumes to know why SpringBoard was put in
+// safe mode: how many times it crashed with tweaks, whether the culprit is exact, and the
+// culprit's path. A later boot clears any marker left over before it starts a fresh system.
+void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
+  char dir_hp[path::kMax], part_hp[path::kMax], final_hp[path::kMax];
+  if (path::resolve("/private/var/idroid", true, dir_hp) == 0) mkdir(dir_hp, 0755);
+  if (path::resolve("/private/var/idroid/safe-mode.txt.part", false, part_hp) != 0 ||
+      path::resolve("/private/var/idroid/safe-mode.txt", false, final_hp) != 0) {
+    return;
+  }
+  // The name is under the guest's root and a guest can put a link there: open the file
+  // itself, never what it points at, and write only to a regular file.
+  int sfd = open(part_hp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+  if (sfd < 0) {
+    // A link planted at the name, or a file this daemon may not write: the marker is not
+    // written, and the log says why this boot has none to read.
+    logf("ikernel: safe-mode marker %s: not written (%s)", part_hp, strerror(errno));
+    return;
+  }
+  struct stat st{};
+  if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    logf("ikernel: safe-mode marker %s: not a regular file, left as it is", part_hp);
+    close(sfd);
+    return;
+  }
+  char msg[384];
+  int n = snprintf(msg, sizeof msg, "crashes=%u\nexact=%d\nculprit=%s\n", crashes, exact ? 1 : 0,
+                   culprit && culprit[0] ? culprit : "unknown");
+  bool ok = n > 0;
+  size_t total = ok ? std::min<size_t>(static_cast<size_t>(n), sizeof msg - 1) : 0;
+  size_t off = 0;
+  while (ok && off < total) {
+    ssize_t w = write(sfd, msg + off, total - off);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    if (w == 0) {
+      ok = false;
+      break;
+    }
+    off += static_cast<size_t>(w);
+  }
+  if (close(sfd) != 0) ok = false;
+  if (ok) rename(part_hp, final_hp);
+  else unlink(part_hp);
+}
+
 // Replaces this process's guest image with `path_in` and enters dyld. When `notify_exec` is
 // true (execve / POSIX_SPAWN_SETEXEC), NOTE_EXEC is published atomically with the new dyld
 // info so observers never see stale pre-exec or cleared state. own_responsibility: see
@@ -1434,8 +1511,8 @@ static void clear_assumed_identity();
   std::vector<std::string> shebang;
   if (read_shebang(path_buf, &shebang)) {
     std::string interpreter = shebang[0];
-    char host[path::kMax];
-    int resolve_error = path::resolve(interpreter.c_str(), true, host);
+    char host[path::kMax], canonical[path::kMax];
+    int resolve_error = path::resolve(interpreter.c_str(), true, host, canonical);
     int exec_error = resolve_error == 0 && access(host, X_OK) != 0 ? errno : 0;
     if ((resolve_error != 0 || exec_error != 0) && g_packages_enabled) {
       static constexpr const char* kRhRoot = "/private/var/containers/Bundle/Application/.jbroot-000114514191980C";
@@ -1447,7 +1524,7 @@ static void clear_assumed_identity();
         const std::string candidates[2] = {std::string(kRhRoot) + rel, std::string("/var/jb") + rel};
         for (const std::string& cand : candidates) {
           char fallback_host[path::kMax];
-          if (path::resolve(cand.c_str(), true, fallback_host) == 0 &&
+          if (path::resolve(cand.c_str(), true, fallback_host, canonical) == 0 &&
               access(fallback_host, X_OK) == 0) {
             interpreter = cand;
             shebang[0] = cand;
@@ -1475,7 +1552,7 @@ static void clear_assumed_identity();
     free(argv);
     argv = next;
     argc = new_argc;
-    snprintf(path_buf, sizeof path_buf, "%s", interpreter.c_str());
+    snprintf(path_buf, sizeof path_buf, "%s", canonical);
   }
 
   ipc::set_reclaim_buffer(0, 0);
@@ -1555,36 +1632,7 @@ static void clear_assumed_identity();
         }
         logf("ikernel: SpringBoard crashed %u times with tweaks (culprit: %s); booting SpringBoard in safe mode",
              crashes, culprit[0] ? culprit : "unknown");
-        char dir_hp[path::kMax], part_hp[path::kMax], final_hp[path::kMax];
-        if (path::resolve("/private/var/idroid", true, dir_hp) == 0) mkdir(dir_hp, 0755);
-        if (path::resolve("/private/var/idroid/safe-mode.txt.part", false, part_hp) == 0 &&
-            path::resolve("/private/var/idroid/safe-mode.txt", false, final_hp) == 0) {
-          int sfd = open(part_hp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-          if (sfd >= 0) {
-            char msg[384];
-            int n = snprintf(msg, sizeof msg, "crashes=%u\nexact=%d\nculprit=%s\n",
-                             crashes, exact ? 1 : 0, culprit[0] ? culprit : "unknown");
-            bool ok = n > 0;
-            size_t total = ok ? std::min<size_t>(static_cast<size_t>(n), sizeof msg - 1) : 0;
-            size_t off = 0;
-            while (ok && off < total) {
-              ssize_t w = write(sfd, msg + off, total - off);
-              if (w < 0) {
-                if (errno == EINTR) continue;
-                ok = false;
-                break;
-              }
-              if (w == 0) {
-                ok = false;
-                break;
-              }
-              off += static_cast<size_t>(w);
-            }
-            if (close(sfd) != 0) ok = false;
-            if (ok) rename(part_hp, final_hp);
-            else unlink(part_hp);
-          }
-        }
+        write_safe_mode_marker(culprit, exact, crashes);
       }
     }
 
@@ -1727,12 +1775,13 @@ static void clear_assumed_identity();
   {
     shm::Hold h(g->lock);
     memcpy(self().image.uuid, exe.uuid, sizeof exe.uuid);
+    self().image.min_address = vm::guest_lo();
   }
   {
     // XNU clears per-thread assumed credentials (UT_SETUID / settid) on exec.
     clear_assumed_identity();
     char host_path[path::kMax], canonical_path[path::kMax];
-    if (path::resolve(resolved, true, host_path, canonical_path) == 0) {
+    if (path::resolve_real(resolved, true, host_path, canonical_path) == 0) {
       struct stat st;
       if (stat(host_path, &st) == 0) {
         idroid::darwin::apply_guest_mode(st, host_path, -1, true, true, true);
@@ -1910,6 +1959,11 @@ bool is_ui_shell(const char* path) {
 bool interactive_main_thread() { return spawned_as_app() || (g && is_ui_shell(self().path)); }
 
 bool frame_thread_sent() { return g_frame_thread_sent; }
+
+bool should_send_frame_thread() {
+  if (g_frame_thread_sent || !interactive_main_thread()) return false;
+  return !(g && is_early_shed_appex(self().path));
+}
 
 bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
 
@@ -2168,6 +2222,8 @@ bool is_protected_daemon(const char* path) {
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-daemon",
       "idroid-installd",      "idroid-dns",          "idroid-location",  "idroid-cellular",
       "idroid-anisette",      "idroid-nacd",         "cameracaptured",
+      // tvOS core shell, home screen, and system UI daemons.
+      "PineBoard",            "HeadBoard",           "BreadBoard",       "TVSystemUIService",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -2240,7 +2296,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   if (!path) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
-    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
+    // WebKit helpers sit behind idle non-core daemons so a transient dip below severe_pct
+    // sheds background daemons first instead of reloading the foreground page in the same tick.
+    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 2 : -1;
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
@@ -2248,7 +2306,7 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
       (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
     // a non-core system daemon binary, never an app or protected daemon
     if (!busy) return 1;
-    return pct < levels.critical_pct ? 2 : -1;
+    return pct < levels.critical_pct ? 3 : -1;
   }
   return -1;
 }
@@ -2347,6 +2405,13 @@ SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_
                  (live_procs == 0 || live_procs > 75))
               : (hidden_long && swap_used_pct >= 25 && pct < 35 &&
                  (live_procs == 0 || live_procs > 110));
+  // With swap sized at half of RAM, the 45%-of-RAM trigger coincides with
+  // 90% swap occupancy. Android may already be ending the foreground app.
+  // In the gap use the narrower idle-exit rules, and only on a crowded
+  // foreground guest with tight available memory and substantial swap use.
+  p.expedite_idle_exit = !is_mac && !hidden_for_ns && live_procs > 140 && pct < 22 &&
+                         !fg_daemon_pressure && swap_used_pct >= 25 &&
+                         swap_free_kb >= 0 && swap_free_kb <= swap_total_kb / 4;
   if (fg_daemon_pressure || bg_daemon_pressure) {
     p.shed_idle_daemons = true;
     p.early_appex_limit = low_ram ? 4 : 8;
@@ -2414,6 +2479,10 @@ IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int li
     p.budget = 2;
   }
   return p;
+}
+
+int effective_idle_exit_budget(const IdleExitPolicy& iep, const SwapPressurePolicy& sp) {
+  return sp.expedite_idle_exit ? std::max(iep.budget, 2) : iep.budget;
 }
 
 bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const MemoryStatus& memstat,
@@ -2787,6 +2856,9 @@ void shed_under_pressure() {
                                                      hidden_for, is_mac, live_procs)
                               : SwapPressurePolicy{};
   const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac, total_kb);
+  // sp is empty for the first minute. Keep normal ages for app extensions.
+  const int idle_budget = effective_idle_exit_budget(iep, sp);
+  constexpr int64_t kTightIdleNs = 30000000000LL;
   const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   const int swap_tier0_cap =
       (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
@@ -2794,7 +2866,7 @@ void shed_under_pressure() {
           : 0;
   const bool report_pressure = (orig_budget > 0 || sp.elevated_pressure) && pct >= 20;
   g->pressure.store({static_cast<int16_t>(report_pressure ? 20 : pct), false});
-  if (orig_budget <= 0 && sp.swap_budget <= 0 && iep.budget <= 0) return;
+  if (orig_budget <= 0 && sp.swap_budget <= 0 && idle_budget <= 0) return;
 
   struct Victim {
     int32_t pid;
@@ -2857,12 +2929,14 @@ void shed_under_pressure() {
         snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
         ++n;
       }
-      if (iep.budget > 0) {
-        if (is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, iep.min_idle_ns, !is_mac)) {
+      if (idle_budget > 0) {
+        const bool early = sp.expedite_idle_exit &&
+            is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, kTightIdleNs, false);
+        if (early || is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, iep.min_idle_ns, !is_mac)) {
           idle_cands[nidle].pid = p.pid;
           idle_cands[nidle].host = p.host_pid;
           idle_cands[nidle].tier = 0;
-          idle_cands[nidle].from_swap_policy = false;
+          idle_cands[nidle].from_swap_policy = early;
           idle_cands[nidle].stamp_ns = std::max(p.dirty.clean_at_ns, p.memstat.idle_since_ns);
           snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
           ++nidle;
@@ -2937,7 +3011,7 @@ void shed_under_pressure() {
 
   // 2. Shed extensions and idle daemons by tier.
   int swap_tier0_killed = 0;
-  for (int tier = 0; tier <= 2 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
+  for (int tier = 0; tier <= 3 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
     for (int i = 0; i < n && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++i) {
       if (victims[i].tier != tier) continue;
       bool charge_swap = false;
@@ -2980,24 +3054,27 @@ void shed_under_pressure() {
       if (respawn_guarded) idle_history.reaped(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
-           tier == 2 ? ", at work" : "");
+           tier == 3 ? ", at work" : "");
     }
+    // Wait one tick to re-sample MemAvailable after shedding lower tiers unless memory is critical.
+    if (tier == 1 && orig_killed > 0 && pct >= levels.critical_pct) break;
   }
 
   // 3. Proactive XNU-style idle-exit for clean kIdleExit processes (longest-idle first),
-  // strictly capped by iep.budget and protected by IdleExitHistory so daemons respawned
+  // strictly capped by idle_budget and protected by IdleExitHistory so daemons respawned
   // quickly by live clients are pinned out and never churned in a loop.
-  if (iep.budget > 0 && nidle > 0) {
+  if (idle_budget > 0 && nidle > 0) {
     std::sort(idle_cands, idle_cands + nidle, [](const Victim& a, const Victim& b) {
       return a.stamp_ns < b.stamp_ns;
     });
     int idle_killed = 0;
-    for (int i = 0; i < nidle && idle_killed < iep.budget; ++i) {
+    for (int i = 0; i < nidle && idle_killed < idle_budget; ++i) {
       if (was_killed(idle_cands[i].pid)) continue;
       if (!history.may_shed(idle_cands[i].path, now, /*severe=*/false)) continue;
       if (!idle_history.may_reap(idle_cands[i].path, idle_cands[i].stamp_ns)) continue;
-      if (!reap_picked_idle_exit(idle_cands[i].pid, idle_cands[i].host, now, iep.min_idle_ns,
-                                 !is_mac)) {
+      const bool early = idle_cands[i].from_swap_policy;
+      if (!reap_picked_idle_exit(idle_cands[i].pid, idle_cands[i].host, now,
+                                 early ? kTightIdleNs : iep.min_idle_ns, !is_mac && !early)) {
         continue;
       }
       ++idle_killed;
@@ -3903,6 +3980,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
                        .count();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
+    snprintf(p.root, sizeof p.root, "%s", self().root[0] ? self().root : path::process_root());
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) {
       snprintf(p.container, sizeof p.container, "%s", spawn_container);
@@ -4012,6 +4090,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Child (or exec in place).
   if (!setexec) {
     g_self = pslot;
+    sync_root();
     g_task_hold = &self().hold;
     claim_reservation_or_exit(pslot, pid);
     ipc::become_task(slot);
@@ -4033,6 +4112,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (have_pcred) set_assumed_identity(spawn_parent_cred);
   } else {
     stay_if_ending();
+    sync_root();
     threads::kill_others();
     trap::reset_sync_after_fork(/*exec=*/true);
     gpu::reset_after_fork();
@@ -4206,8 +4286,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (spawn_proc_type) g_proc_type = spawn_proc_type;
   trap::close_exec_pipes();
   trap::necp_reset(trap::NecpReset::Exec);
-  // (A child's own was set as it was made.)
-  exec_image_impl(gpath, gpath, argv, envp, setexec, setexec && own_responsibility);
+  // (A child's own was set as it was made.) The image is the canonical name the checks above
+  // read; gpath stays the invoked name the child sees.
+  exec_image_impl(canonical, gpath, argv, envp, setexec, setexec && own_responsibility);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -4249,6 +4330,7 @@ trap::Sys fork() {
                        .count();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
+    snprintf(p.root, sizeof p.root, "%s", self().root[0] ? self().root : path::process_root());
     p.sandboxed = self().sandboxed;
     p.sandbox_bypass = self().sandbox_bypass;
     {
@@ -4291,6 +4373,7 @@ trap::Sys fork() {
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   g_self = pslot;
+  sync_root();
   g_task_hold = &self().hold;
   claim_reservation_or_exit(pslot, pid);
   ipc::become_task(slot);
@@ -4710,7 +4793,7 @@ int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]) {
   return n;
 }
 
-// Sum non-PROT_NONE mappings inside [vm::kGuestLo, vm::guest_hi()) so virtual memory
+// Sum non-PROT_NONE mappings inside [vm::reserved_lo(), vm::guest_hi()) so virtual memory
 // metrics reflect guest allocations rather than ikernel's PROT_NONE reservation.
 uint64_t guest_vsize(int host_pid) {
   if (host_pid <= 0) return 0;
@@ -4720,7 +4803,7 @@ uint64_t guest_vsize(int host_pid) {
   if (fd < 0) return 0;
   const uint64_t ghi = vm::guest_hi();
   uint64_t total = 0;
-  memobj::MapsReader reader(0, vm::kGuestLo, ghi);
+  memobj::MapsReader reader(0, vm::reserved_lo(), ghi);
   char chunk[4096];
   bool done = false;
   while (!done) {
@@ -4786,6 +4869,31 @@ bool cwd_of(int32_t pid, char* out, size_t cap) {
   Proc* p = by_pid(pid);
   if (!p || p->exited) return false;
   snprintf(out, cap, "%s", p->cwd[0] ? p->cwd : "/");
+  return true;
+}
+
+void set_root() {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  const char* root = path::process_root();
+  snprintf(self().root, sizeof self().root, "%s", (root && root[0]) ? root : "/");
+}
+
+void sync_root() {
+  if (!g) return;
+  char root[path::kMax];
+  const char* current = path::process_root();
+  snprintf(root, sizeof root, "%s", (current && current[0]) ? current : "/");
+  shm::Hold h(g->lock);
+  snprintf(self().root, sizeof self().root, "%s", root);
+}
+
+bool root_of(int32_t pid, char* out, size_t cap) {
+  if (!g || !out || !cap) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  snprintf(out, cap, "%s", p->root[0] ? p->root : "/");
   return true;
 }
 
