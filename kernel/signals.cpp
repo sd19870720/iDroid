@@ -42,6 +42,7 @@
 #include "isa_compat.h"
 #include "kevent.h"
 #include "launch_boost.h"
+#include "start_boost.h"
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
@@ -135,6 +136,7 @@ static int create_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)
   {
     auto placement = home_cores::before_clone();
     launch_boost::CloneGuard boost_guard;
+    start_boost::ThreadGuard start_guard;
     HostStart* start = helper && threads::g_nice_reset_new_thread ? new HostStart{main, arg} : nullptr;
     r = start ? pthread_create(t, attr, host_start, start) : pthread_create(t, attr, main, arg);
     if (r) delete start;
@@ -1608,6 +1610,12 @@ bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void
       &w);
 }
 
+void each_live_thread(void (*fn)(ThreadHost* th)) {
+  RetiredHold h;
+  for (auto& slot : g_live)
+    if (ThreadHost* th = slot.load(std::memory_order_acquire)) fn(th);
+}
+
 void thread_mark_started(ThreadHost* th) {
   if (!th) return;
   while (__atomic_exchange_n(&th->startup_lock, 1, __ATOMIC_ACQUIRE) != 0) sched_yield();
@@ -2325,6 +2333,12 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx, int fr
     return;
   }
   proc::stay_if_ending();  // (nor does a fault of such a thread count)
+  siginfo_t access;
+  if (sig == SIGILL && si->si_code == ILL_ILLOPC) {
+    access = {};
+    if (isa_compat::emulate(uc, &access)) return;
+    if (access.si_signo) sig = access.si_signo, si = &access;  // its memory operand is what is wrong
+  }
   switch (sig) {
     case SIGSYS: {
       ThreadHost* th = current_thread();
@@ -2339,7 +2353,6 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx, int fr
       return;
     }
     case SIGILL:
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
       if (deliver_guest_fault(sig, si, uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
@@ -2474,16 +2487,16 @@ void install_signal_handlers() {
   sigemptyset(&sa.sa_mask);
   for (int s : {SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE})
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
-  // thread_suspend, thread_terminate and exec send these again every 2 ms until the thread
-  // stops, and real-time signals queue: a thread that waits for memory in a page fault, or gets
+  // thread_suspend, thread_terminate and exec, and a close of a socket a thread waits on (bsd.cpp
+  // EndedCalls), send these again every 1 or 2 ms until the thread stops or has left its call, and real-time signals queue: a thread that waits for memory in a page fault, or gets
   // no CPU, finds them all at once. Without SA_NODEFER they run one after another; nested,
   // 53 frames fill the alternate stack and the next ones overwrite it.
   struct sigaction one = sa;
   one.sa_flags &= ~SA_NODEFER;
   if (sigaction(kTerminateSignal, &one, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
+  if (sigaction(kCancelSignal, &one, nullptr) != 0) fatal("sigaction %d", kCancelSignal);
   one.sa_flags |= SA_RESTART;
   if (sigaction(kSuspendSignal, &one, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
-  if (sigaction(kCancelSignal, &sa, nullptr) != 0) fatal("sigaction %d", kCancelSignal);
   pthread_cancel::g_cancel_syscall = idroid_cancel_syscall;
   pthread_cancel::g_wait_cancel_wake = wait_cancel_wake;
   pthread_cancel::g_notify_cancel_wake = notify_cancel_wake;

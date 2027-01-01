@@ -5,6 +5,8 @@
 // into it are valid in every process. Holds the IPC tables, messages and the process
 // table. Locks and futexes in it are process-shared.
 #pragma once
+#include <sys/types.h>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -47,6 +49,11 @@ struct Hold {
   Lock& l_;
 };
 
+// Sends SIGCONT to host process `pid` for the guest; what kill() returns, and its errno. The
+// process may be on its way to stop itself again, having been stopped with a lock held
+// (continue_owner): this one is for good.
+int continue_process(pid_t pid);
+
 // Process-local exit coordination: blocks sibling threads in this host process from
 // acquiring a new outermost shm::Lock and waits briefly for any sibling currently inside
 // a shm::Lock to finish and park on unlock, so _exit() does not abandon shared locks
@@ -60,6 +67,8 @@ void wait_for_signal();
 void reset_after_fork();
 // Invalidates the calling thread's cached TID (used around CLONE_VM|CLONE_VFORK helpers).
 void clear_tid_cache();
+// The calling thread's host TID, from that cache.
+int tid();
 
 // Retains process-local quiescence participation across post-unlock shared-state work
 // (such as flushing deferred IPC futex wakes and handles after releasing ipc::g->lock).

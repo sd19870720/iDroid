@@ -28,7 +28,8 @@ app and links are structured, and where everything lives in the repository.
   CPUs with PAuth need Linux 5.13+ or a kernel with PAC key control backported, such as
   Android 5.10 GKI. The minimum without PAuth is Linux 4.19. Where a processor lacks
   Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
-  are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
+  are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent, atomics to
+  branches to LL/SC loops when LSE is); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
   experimental). A shared-cache `pacga` that traps is rewritten to a branch into a stub
   that computes the same keyed code without a signal ([pacga.md](pacga.md)).
@@ -72,7 +73,10 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    at slide 0 and rewrites thread-pointer accesses and ISA compatibility instructions
    (`-ldar`, `-nopauth`, `-nolse2`) as soon as it finishes writing that file. This avoids reading
    several GB back from storage. The cache step then uses the main file's UUID to select
-   and apply the patches defined in `tools/fwprep/cache.go`. The standalone `fwprep cache`
+   and apply the patches defined in `tools/fwprep/cache.go`. Where the processor has no LSE
+   (`-nolse`), it then turns the cache's atomics into branches to LL/SC loops
+   (`tools/fwprep/lse.go`), which lie in an `idroid-lse-<address>` file for each executable
+   mapping and which ikernel maps at that address. The standalone `fwprep cache`
    still does all of this on an extracted directory. Each executable mapping's
    `idroid-tsd-<address>` file identifies the original `TPIDRRO_EL0` reads by address
    and destination register. At load time ikernel redirects those reads to the current
@@ -256,7 +260,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   over a running iOS.
 - **What stands over a running system.** Views and not Compose, whose start would cost the picture
   below it frames; `Views.kt` has their part of the kit. `GuestQuickActions.kt` is the quick panel,
-  which the floating `QuickButton.java` and the settings open, `BootHelp.java` the button of a slow boot,
+  which the floating `QuickButton.java` (on unless turned off; once tapped, it rests as a bar at the
+  edge) and the settings open, `BootHelp.java` the button of a slow boot,
   `MacControls.java`, `TvControls.java` and `VisionKeyboard.java` what those systems need besides
   touch. Buttons that float are dark in both themes (`Floating`).
 - **The setup guide (`SetupActivity.kt`, `Setup.java`).** Five pages: which system, the check of
@@ -305,8 +310,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   slide both to scroll. This mode works with apps that wait for mouse events, such
   as the zoom button's window menu on 26B131. A short press on the pointer button
   switches between **Trackpad** and the last direct mode without rebooting.
-  When macOS is shown on an external display, the device running the app acts as a trackpad
-  regardless of this setting.
+  When macOS is shown on an external display, the phone remains a trackpad regardless of this
+  setting. A touchscreen on that display is a separate device: its contacts reach macOS directly
+  as native touchscreen input (`ExternalTouch.java`), so the phone trackpad and the monitor's
+  touchscreen can be used at the same time.
 - **Mac menus (`MacMenuBar.java`).** In either direct mode tap a menu title, then tap
   an item. In full screen, tap the top edge once to reveal the menu bar first. The Aqua
   agent checks the on-screen menu bar bounds on demand. Only a short tap on a visible
@@ -335,9 +342,11 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   device's shape (an iPhone portrait; a Mac its panel's, the running Mac's or else the one
   its next boot takes on that monitor, 16:9 when neither is known) unless the person resized
   it before: an app may not resize its own window, but it may say where a new one opens, so
-  the first window is opened again shaped, through `DesktopReshape`'s task. Each device keeps
-  its own size (full screen, the size a window opened or arrived at, and the app's own shape
-  are not taken for one). iOS stays upright in it: the panel does not turn with the monitor.
+  the first window is opened again shaped, through `DesktopReshape`'s task. Each device
+  keeps its own size (full screen, the size a window opened or arrived at, and the app's own
+  shape are not taken for one), and a switch to another system from Settings opens a new
+  window in that system's shape where the old one was. iOS stays upright in it: the panel
+  does not turn with the monitor.
 - **Mac shortcuts.** Tap **⌘** to show editing actions such as Select All, Copy, Undo
   and Save. **Full Screen** sends **⌃⌘F** to enter or leave full screen in supported apps.
   These use the foreground Mac app's keyboard shortcuts and its own clipboard.
@@ -780,10 +789,10 @@ responder chooses its source per datagram.
 
 The app also restores the phone's CarPlay launch jobs through
 `fwprep job -carplay`. If that fails, CarPlay stays off for that boot. The display's encoder does not depend on it: on any
-iPhone boot the kernel exposes `/dev/idroid-carplay-encoder` to `airplayd`
+iPhone or iPad boot the kernel exposes `/dev/idroid-carplay-encoder` to `airplayd`
 and the `H264H7.videoencoder` plug-in registers `ftvc` there, which screen
-mirroring uses too when `airplayd` encodes H.264 itself. The phone's separate
-HEVC mirroring and camera paths continue to use their existing devices.
+mirroring uses too when `airplayd` encodes H.264 itself. The iPhone's separate
+HEVC mirroring and the camera paths continue to use their existing devices.
 
 #### Low energy discovery
 
@@ -888,7 +897,10 @@ the app's network access:
   synthetic service and `idroid-dns` removes the global key. A failed read or invalid
   service order leaves the previous value in place. The daemon's entitlement allows
   writes to all three keys. With a gateway, configd can select the primary service. On a
-  direct route, the daemon publishes a supplemental resolver matching the root domain. It
+  direct default route (cellular, 464XLAT CLAT, full-tunnel VPN) or an NECP-routed
+  split-exclusion VPN, the daemon publishes `en0`'s own IPv4 address as `Router` so
+  configd still elects `dev.idroid.en0` primary and builds a default DNS configuration;
+  it falls back to a supplemental root-domain resolver only when no route is present. It
   checks the link, IPv4, DNS and proxy keys every 10 seconds, including after a configd
   restart. Proxy publication is independent of IPv4/DNS publication. The macOS daemon
   leaves proxy management to macOS.
@@ -963,11 +975,11 @@ and malformed names. A standalone guest does not run the system daemons.
 | `kernel/threads.cpp`, `kevent.cpp` | pthreads, the workqueue, semaphores; `kqueue`, `kevent`, workloops |
 | `kernel/proc.cpp`, `shm.cpp`, `vm.cpp`, `memobj.cpp` | processes; the shared arena and its locks; the guest address space; memory entries |
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |
-| `kernel/isa_compat.cpp`, `pacga.cpp`, `codesign.cpp`, `gpu.cpp` | software fallbacks for missing Armv8.3 instructions (and the stubs that replace a trapping `pacga`); code-signing stubs; GPU IOKit transport |
-| `kernel/gen/` | trap and MIG routine names, generated from XNU's tables (`tools/gen_*_names.py`) |
+| `kernel/isa_compat.cpp`, `pacga.cpp`, `codesign.cpp`, `gpu.cpp` | software fallbacks for instructions the processor lacks (and the stubs that replace a trapping `pacga`); code-signing stubs; GPU IOKit transport |
+| `kernel/gen/` | trap and MIG routine names, generated from XNU's tables (`tools/gen_*_names.py`); the Unicode data path lookup respells names by (`tools/gen_unicode_names.py`) |
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
-| `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
+| `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py`, `gen_unicode_names.py` |
 | `guest/airplay/` | VideoToolbox encoder plug-in (`H264H7.videoencoder`) for AirPlay HEVC mirroring and `ftvc` (H.264, AirPlay and CarPlay) ([guest/airplay/README.md](../guest/airplay/README.md), `scripts/build-airplay.sh`) |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/daemon/` | unified root guest daemon (`idroid-daemon`) for iOS, iPadOS, and tvOS: HTTP/WebSocket RPC API, Irisin RootHide/Rootless bootstrap management, and embedded DNS/location/cellular/installer bridges (`scripts/build-daemon.sh`) |

@@ -38,7 +38,7 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
                         ),
                     )
                 },
-                switch(R.string.nav_button, QuickButton.ENABLED, keywords = "assistivetouch 悬浮球"),
+                switch(R.string.nav_button, QuickButton.ENABLED, unset = true, keywords = "assistivetouch 悬浮球"),
             ),
             footer = text(R.string.nav_button_detail),
         ))
@@ -69,6 +69,14 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
         add(alone(
             switch(R.string.stop_on_remove, BackgroundService.STOP_ON_REMOVE, keywords = "recents 最近任务 划掉"),
             R.string.stop_on_remove_detail,
+        ))
+        add(Section(
+            listOf(switch(
+                R.string.nav_home_cores, Kernel.HOME_CORES,
+                keywords = "touch response latency SpringBoard CPU home-cores 滑动 跟手 延迟 大核",
+            )),
+            header = text(R.string.settings_advanced),
+            footer = text(R.string.nav_home_cores_detail),
         ))
         if (Device.WATCH.installed(a)) {
             if (pip) add(alone(
